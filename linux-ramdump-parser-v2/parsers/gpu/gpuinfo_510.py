@@ -9,19 +9,30 @@
 # MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 # GNU General Public License for more details.
 
-from parser_util import RamParser
-from print_out import print_out_str
 import linux_list
-import traceback
 import linux_radix_tree
+import traceback
+
+from parser_util import RamParser
+from parsers.gpu.gpu_snapshot import create_snapshot_from_ramdump
+from parsers.gpu.gpu_eventlog import parse_eventlog_buffer
+from print_out import print_out_str
+
 
 # Global Configurations
 ADRENO_DISPATCH_DRAWQUEUE_SIZE = 128
+KGSL_DEVMEMSTORE_SIZE = 40
 KGSL_PRIORITY_MAX_RB_LEVELS = 4
 KGSL_MAX_PWRLEVELS = 16
-MAX_CONTEXT_ID = 800
-KGSL_MAX_POOLS = 4
+KGSL_MAX_POOLS = 6
 PAGE_SIZE = 4096
+
+KGSL_CONTEXT_SECURE = 0x00020000
+
+kgsl_ctx_type = ['ANY', 'GL', 'CL', 'C2D', 'RS', 'VK']
+
+adreno_preempt_state = ['NONE', 'START', 'TRIGGERED', 'FAULTED', 'PENDING',
+                        'COMPLETE']
 
 
 def strhex(x): return str(hex(x))
@@ -39,6 +50,7 @@ class GpuParser_510(RamParser):
             (self.parse_kgsl_mem, "KGSL Memory Stats", 'gpuinfo.txt'),
             (self.parse_rb_inflight_data, "Ringbuffer and Inflight Queues",
              'gpuinfo.txt'),
+            (self.parse_preempt_data, "Preemption", 'gpuinfo.txt'),
             (self.parse_dispatcher_data, "Dispatcher", 'gpuinfo.txt'),
             (self.parse_mutex_data, "KGSL Mutexes", 'gpuinfo.txt'),
             (self.parse_scratch_memory, "Scratch Memory", 'gpuinfo.txt'),
@@ -53,6 +65,7 @@ class GpuParser_510(RamParser):
             (self.parse_fence_data, "Fences", 'gpu_sync_fences.txt'),
             (self.parse_open_process_mementry, "Open Process Mementries",
              'open_process_mementries.txt'),
+            (self.parse_eventlog_data, "Eventlog Buffer", 'eventlog.txt'),
         ]
 
         self.rtw = linux_radix_tree.RadixTreeWalker(dump)
@@ -78,7 +91,7 @@ class GpuParser_510(RamParser):
     def writeln(self, string=""):
         self.out.write(string + '\n')
 
-    def print_context_data(self, ctx_addr):
+    def print_context_data(self, ctx_addr, format_str):
         dump = self.ramdump
         context_id = str(dump.read_structure_field(
             ctx_addr, 'struct kgsl_context', 'id'))
@@ -93,38 +106,70 @@ class GpuParser_510(RamParser):
         upid_offset = dump.field_offset('struct pid', 'numbers')
         upid = dump.read_int(pid + upid_offset)
 
-        comm_offset = dump.field_offset('struct kgsl_process_private',
-                                        'comm')
+        comm_offset = dump.field_offset('struct kgsl_process_private', 'comm')
         comm = str(dump.read_cstring(proc_priv + comm_offset))
-        ptr = strhex(ctx_addr)
-        format_str = '{0:20} {1:20} {2:20} {3:30}'
-        self.writeln(format_str.format(context_id, str(upid), comm, ptr))
+        if comm == '' or upid is None:
+            return
+
+        ctx_type = dump.read_structure_field(ctx_addr,
+                                             'struct adreno_context', 'type')
+        flags = dump.read_structure_field(ctx_addr,
+                                          'struct kgsl_context', 'flags')
+        is_secure = bool(flags & KGSL_CONTEXT_SECURE)
+
+        ktimeline_offset = dump.field_offset('struct kgsl_context',
+                                             'ktimeline')
+        ktimeline_addr = dump.read_pointer(ctx_addr + ktimeline_offset)
+        ktimeline_last_ts = dump.read_structure_field(
+                ktimeline_addr, 'struct kgsl_sync_timeline', 'last_timestamp')
+
+        memstore_obj = dump.read_structure_field(self.devp,
+                                                 'struct kgsl_device',
+                                                 'memstore')
+        hostptr = dump.read_structure_field(memstore_obj,
+                                            'struct kgsl_memdesc', 'hostptr')
+        ctx_memstr_offset = int(context_id) * KGSL_DEVMEMSTORE_SIZE
+        soptimestamp = dump.read_s32(hostptr + ctx_memstr_offset)
+        eoptimestamp = dump.read_s32(hostptr + ctx_memstr_offset + 8)
+
+        self.writeln(format_str.format(context_id, str(upid), comm,
+                     strhex(ctx_addr), kgsl_ctx_type[ctx_type], strhex(flags),
+                     str(is_secure), str(ktimeline_last_ts),
+                     str(soptimestamp), str(eoptimestamp)))
 
     def parse_context_data(self, dump):
-        format_str = '{0:20} {1:20} {2:20} {3:30}'
-        self.writeln(format_str.format("CONTEXT ID", "PID", "PROCESS_NAME",
-                                       "ADRENO_DRAW_CONTEXT_PTR"))
+        format_str = '{0:10} {1:10} {2:20} {3:28} {4:12} ' + \
+                     '{5:12} {6:12} {7:16} {8:14} {9:14}'
+        self.writeln(format_str.format("CTX_ID", "PID", "PROCESS_NAME",
+                                       "ADRENO_DRAWCTX_PTR", "CTX_TYPE",
+                                       "FLAGS", "IS_SECURE",
+                                       "TIMELINE_LST_TS", "SOP_TS", "EOP_TS"))
         context_idr = dump.struct_field_addr(self.devp, 'struct kgsl_device',
                                              'context_idr')
-        self.rtw.walk_radix_tree(context_idr, self.print_context_data)
+        self.rtw.walk_radix_tree(context_idr,
+                                 self.print_context_data, format_str)
 
     def parse_active_context_data(self, dump):
-        format_str = '{0:20} {1:20} {2:20} {3:30}'
-        self.writeln(format_str.format("CONTEXT ID", "PID", "PROCESS_NAME",
-                                       "ADRENO_DRAW_CONTEXT_PTR"))
+        format_str = '{0:10} {1:10} {2:20} {3:28} {4:12} ' + \
+                     '{5:12} {6:12} {7:16} {8:14} {9:14}'
+        self.writeln(format_str.format("CTX_ID", "PID", "PROCESS_NAME",
+                                       "ADRENO_DRAWCTX_PTR", "CTX_TYPE",
+                                       "FLAGS", "IS_SECURE",
+                                       "TIMELINE_LST_TS", "SOP_TS", "EOP_TS"))
         node_addr = dump.struct_field_addr(self.devp, 'struct adreno_device',
                                            'active_list')
         list_elem_offset = dump.field_offset('struct adreno_context',
                                              'active_node')
         active_context_list_walker = linux_list.ListWalker(dump, node_addr,
                                                            list_elem_offset)
-        active_context_list_walker.walk(node_addr, self.print_context_data)
+        active_context_list_walker.walk(node_addr,
+                                        self.print_context_data, format_str)
 
     def parse_open_process_mementry(self, dump):
         self.writeln('WARNING: Some nodes can be corrupted one, Ignore them.')
-        format_str = '{0:20} {1:20} {2:20} {3:30} {4:20} {5:20} {6:20}'
+        format_str = '{0:20} {1:20} {2:12} {3:30} {4:20} {5:20} {6:12} {7:20}'
         self.writeln(format_str.format("PID", "PNAME", "INDEX", "MEMDESC_ADDR",
-                                       "MEMDESC_SIZE", "GPUADDR",
+                                       "MEMDESC_SIZE", "GPUADDR", "FLAGS",
                                        "PENDING_FREE"))
 
         node_addr = dump.read('kgsl_driver.process_list.next')
@@ -144,6 +189,8 @@ class GpuParser_510(RamParser):
 
         comm_offset = dump.field_offset('struct kgsl_process_private', 'comm')
         pname = str(dump.read_cstring(kgsl_private_base_addr + comm_offset))
+        if pname == '' or upid is None:
+            return
 
         mem_idr_offset = dump.field_offset('struct kgsl_process_private',
                                            'mem_idr')
@@ -158,7 +205,7 @@ class GpuParser_510(RamParser):
 
     def __print_mementry_info(self, mementry_addr, pid, pname, print_header):
         dump = self.ramdump
-        format_string = '{0:20} {1:20} {2:20} {3:30} {4:20} {5:20} {6:20}'
+        format_str = '{0:20} {1:20} {2:12} {3:30} {4:20} {5:20} {6:12} {7:20}'
         memdesc_offset = dump.field_offset('struct kgsl_mem_entry', 'memdesc')
         kgsl_memdesc_address = mementry_addr + memdesc_offset
 
@@ -169,25 +216,28 @@ class GpuParser_510(RamParser):
                                             'gpuaddr')
         idr_id = dump.read_structure_field(mementry_addr,
                                            'struct kgsl_mem_entry', 'id')
+        flags = dump.read_structure_field(kgsl_memdesc_address,
+                                          'struct kgsl_memdesc', 'flags')
         pending_free = dump.read_structure_field(mementry_addr,
                                                  'struct kgsl_mem_entry',
                                                  'pending_free')
 
         if print_header[0] is True:
-            self.writeln(format_string.format(
+            self.writeln(format_str.format(
                 str(pid), pname, hex(idr_id), hex(kgsl_memdesc_address),
-                str(size), hex(gpuaddr), str(pending_free)))
+                str(size), hex(gpuaddr), strhex(flags), str(pending_free)))
             # Set to False to skip printing pid and pname for the rest
             print_header[0] = False
         else:
-            self.writeln(format_string.format(
+            self.writeln(format_str.format(
                 "", "", hex(idr_id), hex(kgsl_memdesc_address), str(size),
-                hex(gpuaddr), str(pending_free)))
+                hex(gpuaddr), strhex(flags), str(pending_free)))
 
     def parse_kgsl_data(self, dump):
-        open_count = dump.read_structure_field(self.devp,
-                                               'struct kgsl_device',
+        open_count = dump.read_structure_field(self.devp, 'struct kgsl_device',
                                                'open_count')
+        active_cnt = dump.read_structure_field(self.devp, 'struct kgsl_device',
+                                               'active_cnt')
         state = dump.read_structure_field(self.devp,
                                           'struct kgsl_device', 'state')
         requested_state = dump.read_structure_field(self.devp,
@@ -244,6 +294,7 @@ class GpuParser_510(RamParser):
                                                'id')
 
         self.writeln('open_count: ' + str(open_count))
+        self.writeln('active_cnt: ' + str(active_cnt))
         self.writeln('state: ' + str(state))
         self.writeln('requested_state: ' + str(requested_state))
         self.writeln('ft_policy: ' + str(ft_policy))
@@ -296,6 +347,25 @@ class GpuParser_510(RamParser):
         for i in range(KGSL_MAX_POOLS):
             self.writeln('\t' + str(pool_order[i]) + ' order pool size: ' +
                          str_convert_to_kb(pool_size[i]*PAGE_SIZE))
+
+    def parse_eventlog_data(self, dump):
+        parse_eventlog_buffer(self.writeln, dump)
+
+    def parse_preempt_data(self, dump):
+        preempt_addr = dump.struct_field_addr(self.devp,
+                                              'struct adreno_device',
+                                              'preempt')
+        state = dump.read_structure_field(preempt_addr,
+                                          'struct adreno_preemption', 'state')
+        count = dump.read_structure_field(preempt_addr,
+                                          'struct adreno_preemption', 'count')
+        preempt_level = dump.read_structure_field(preempt_addr,
+                                                  'struct adreno_preemption',
+                                                  'preempt_level')
+
+        self.writeln('state: ' + adreno_preempt_state[state])
+        self.writeln('count: ' + str(count))
+        self.writeln('preempt_level: ' + str(preempt_level))
 
     def parse_dispatcher_data(self, dump):
         dispatcher_addr = dump.struct_field_addr(self.devp,
@@ -531,6 +601,9 @@ class GpuParser_510(RamParser):
         bus_ab_mbytes = dump.read_structure_field(pwrctrl_address,
                                                   'struct kgsl_pwrctrl',
                                                   'bus_ab_mbytes')
+        idle_timer = dump.read_structure_field(pwrctrl_address,
+                                               'struct kgsl_pwrctrl',
+                                               'interval_timeout')
         pwr_levels_result = []
         pwrlevels_base_address = pwrctrl_address + \
             dump.field_offset('struct kgsl_pwrctrl', 'pwrlevels')
@@ -565,6 +638,7 @@ class GpuParser_510(RamParser):
         self.writeln('bus_percent_ab:  ' + str(bus_percent_ab))
         self.writeln('bus_width:  ' + str(bus_width))
         self.writeln('bus_ab_mbytes:  ' + str(bus_ab_mbytes))
+        self.writeln('idle_timer:  ' + str(idle_timer))
         self.writeln()
 
         self.writeln('pwrlevels_base_address:  '
@@ -656,18 +730,26 @@ class GpuParser_510(RamParser):
                                                  'memstore')
         hostptr = dump.read_structure_field(memstore_obj,
                                             'struct kgsl_memdesc', 'hostptr')
-        self.write("hostptr:  " + strhex(hostptr) + "\n")
+        size = dump.read_structure_field(memstore_obj,
+                                         'struct kgsl_memdesc', 'size')
+        preempted = dump.read_s32(hostptr + 16)
+        current_context = dump.read_s32(hostptr + 32)
+
+        self.writeln("hostptr: " + strhex(hostptr))
+        self.writeln("current_context: " + str(current_context))
+        self.writeln("preempted: " + str(preempted) + " [Deprecated]")
 
         def add_increment(x): return x + 4
 
-        format_str = '{0:^20} {1:^20} {2:^20} {3:^20} {4:^20}'
-        print_str = format_str.format("soptimestamp", "eoptimestamp",
-                                      "preempted", "ref_wait_ts",
-                                      "current_context")
-        self.writeln(print_str)
+        self.writeln("\nrb contexts:")
+        format_str = '{0:^20} {1:^20} {2:^20} {3:^20}'
+        self.writeln(format_str.format("rb_index", "soptimestamp",
+                                       "eoptimestamp", "current_context"))
 
-        hostptr_init = hostptr
-        while (hostptr - hostptr_init) <= 8*1024:
+        # Skip process contexts since their timestamps are
+        # displayed in open/active context sections
+        hostptr = hostptr + size - (5 * KGSL_DEVMEMSTORE_SIZE) - 8
+        for rb_id in range(KGSL_PRIORITY_MAX_RB_LEVELS):
             soptimestamp = dump.read_s32(hostptr)
             hostptr = add_increment(hostptr)
             # skip unused entry
@@ -676,11 +758,11 @@ class GpuParser_510(RamParser):
             hostptr = add_increment(hostptr)
             # skip unused entry
             hostptr = add_increment(hostptr)
-            preempted = dump.read_s32(hostptr)
+            # skip preempted entry
             hostptr = add_increment(hostptr)
             # skip unused entry
             hostptr = add_increment(hostptr)
-            ref_wait_ts = dump.read_s32(hostptr)
+            # skip ref_wait_ts entry
             hostptr = add_increment(hostptr)
             # skip unused entry
             hostptr = add_increment(hostptr)
@@ -689,13 +771,8 @@ class GpuParser_510(RamParser):
             # skip unused entry
             hostptr = add_increment(hostptr)
 
-            if (soptimestamp or eoptimestamp or preempted or ref_wait_ts
-                    or current_context):
-                print_str = format_str.format(hex(soptimestamp),
-                                              hex(eoptimestamp), preempted,
-                                              hex(ref_wait_ts),
-                                              current_context)
-                self.writeln(print_str)
+            self.writeln(format_str.format(str(rb_id), str(soptimestamp),
+                                           str(eoptimestamp), current_context))
 
     def parse_fence_data(self, dump):
         context_idr = dump.struct_field_addr(self.devp,
@@ -732,10 +809,10 @@ class GpuParser_510(RamParser):
                      + str(kgsl_sync_timeline_kref_counter))
 
     def parse_open_process_data(self, dump):
-        format_str = '{0:10} {1:20} {2:20} {3:30} {4:20}'
+        format_str = '{0:10} {1:20} {2:20} {3:30} {4:20} {5:20}'
         self.writeln(format_str.format("PID", "PNAME", "PROCESS_PRIVATE_PTR",
-                                       "kgsl-pagetable-address",
-                                       "kgsl-cur-memory"))
+                                       "KGSL_PAGETABLE_ADDRESS",
+                                       "KGSL_CUR_MEMORY", "CTX_CNT"))
 
         node_addr = dump.read('kgsl_driver.process_list.next')
         list_elem_offset = dump.field_offset(
@@ -753,6 +830,8 @@ class GpuParser_510(RamParser):
 
         comm_offset = dump.field_offset('struct kgsl_process_private', 'comm')
         pname = dump.read_cstring(kgsl_private_base_addr + comm_offset)
+        if pname == '' or upid is None:
+            return
 
         kgsl_pagetable_address = dump.read_structure_field(
             kgsl_private_base_addr, 'struct kgsl_process_private', 'pagetable')
@@ -763,9 +842,13 @@ class GpuParser_510(RamParser):
 
         val = dump.read_slong(stats_addr)
 
+        ctxt_count = dump.read_structure_field(kgsl_private_base_addr,
+                                               'struct kgsl_process_private',
+                                               'ctxt_count')
         self.writeln(format_str.format(
             str(upid), str(pname), hex(kgsl_private_base_addr),
-            hex(kgsl_pagetable_address), str_convert_to_kb(val)))
+            hex(kgsl_pagetable_address), str_convert_to_kb(val),
+            str(ctxt_count)))
 
     def parse_pagetables(self, dump):
         format_str = '{0:14} {1:16} {2:20}'
@@ -818,11 +901,13 @@ class GpuParser_510(RamParser):
                                                      'log_stream_enable')
             log_stream_enable = dump.read_bool(log_stream_addr)
         else:
-            gmu_device = 'struct genc_gmu_device'
+            gmu_device = 'struct gen7_gmu_device'
             gmu_dev_addr = dump.sibling_field_addr(self.devp,
-                                                   'struct genc_device',
+                                                   'struct gen7_device',
                                                    'adreno_dev', 'gmu')
 
+        gmu_fw_ver = dump.read_u32(gmu_dev_addr)
+        pwr_fw_ver = dump.read_u32(gmu_dev_addr + 8)
         flags = dump.read_structure_field(gmu_dev_addr, gmu_device, 'flags')
         idle_level = dump.read_structure_field(gmu_dev_addr, gmu_device,
                                                'idle_level')
@@ -831,6 +916,9 @@ class GpuParser_510(RamParser):
         cm3_fault = dump.read_structure_field(gmu_dev_addr, gmu_device,
                                               'cm3_fault')
 
+        self.writeln('GMU Firmware Version: ' + strhex(gmu_fw_ver))
+        self.writeln('Power Firmware Version: ' + strhex(pwr_fw_ver))
+        self.writeln()
         self.writeln('idle_level: ' + str(idle_level))
         self.writeln('internal gmu flags: ' + strhex(flags))
         self.writeln('global_entries: ' + str(global_entries))
@@ -838,6 +926,19 @@ class GpuParser_510(RamParser):
             self.writeln('preallocations: ' + str(preallocations))
             self.writeln('log_stream_enable: ' + str(log_stream_enable))
         self.writeln('cm3_fault: ' + str(cm3_fault))
+
+        domain = dump.read_structure_field(gmu_dev_addr, gmu_device, 'domain')
+        arm_smmu = dump.container_of(domain,
+                                     'struct arm_smmu_domain', 'domain')
+        pgtbl_ops = dump.read_structure_field(arm_smmu,
+                                              'struct arm_smmu_domain',
+                                              'pgtbl_ops')
+        pgtbl_cfg = dump.sibling_field_addr(pgtbl_ops,
+                                            'struct io_pgtable', 'ops', 'cfg')
+        ttbr0_val = dump.read_structure_field(pgtbl_cfg,
+                                              'struct io_pgtable_cfg',
+                                              'arm_lpae_s1_cfg.ttbr')
+        self.writeln('ttbr0: ' + strhex(ttbr0_val))
 
         num_clks = dump.read_structure_field(gmu_dev_addr, gmu_device,
                                              'num_clks')
@@ -852,9 +953,9 @@ class GpuParser_510(RamParser):
         gmu_logs = dump.read_structure_field(gmu_dev_addr, gmu_device,
                                              'gmu_log')
         hostptr = dump.read_structure_field(gmu_logs,
-                                            'struct gmu_memdesc', 'hostptr')
+                                            'struct kgsl_memdesc', 'hostptr')
         size = dump.read_structure_field(gmu_logs,
-                                         'struct gmu_memdesc', 'size')
+                                         'struct kgsl_memdesc', 'size')
 
         self.writeln('\nTrace Details:')
         self.writeln('\tStart Address: ' + strhex(hostptr))
@@ -935,6 +1036,7 @@ class GpuParser_510(RamParser):
         atomic_snapshot = dump.read_bool(atomic_snapshot_addr)
         if not atomic_snapshot:
             self.writeln('No atomic snapshot detected.')
+            self.create_mini_snapshot(dump)
             return
 
         atomic_snapshot_offset = dump.field_offset(
@@ -946,6 +1048,7 @@ class GpuParser_510(RamParser):
 
         if atomic_snapshot_base == 0 or atomic_snapshot_size == 0:
             self.writeln('Invalid atomic snapshot.')
+            self.create_mini_snapshot(dump)
             return
 
         self.writeln('Atomic Snapshot Details:')
@@ -958,3 +1061,6 @@ class GpuParser_510(RamParser):
         self.writeln('\nData dumped to atomic_snapshot.bpmd')
         file.write(data)
         file.close()
+
+    def create_mini_snapshot(self, dump):
+        create_snapshot_from_ramdump(self.devp, dump)

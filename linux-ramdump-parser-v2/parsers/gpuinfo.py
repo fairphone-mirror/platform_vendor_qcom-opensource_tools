@@ -22,7 +22,8 @@ class GpuParser(RamParser):
         super(GpuParser, self).__init__(dump)
 
     def parse(self):
-        if not self.ramdump.is_config_defined('CONFIG_QCOM_KGSL'):
+        if not (self.ramdump.is_config_defined('CONFIG_QCOM_KGSL') or
+                'msm_kgsl' in self.ramdump.ko_file_names):
             print_out_str(
                 "No GPU support detected... Skipping GPU parser.")
             return
@@ -30,7 +31,7 @@ class GpuParser(RamParser):
         if (self.ramdump.kernel_version == (0, 0, 0) or
            self.ramdump.kernel_version >= (5, 10, 0)):
             self.parser = GpuParser_510(self.ramdump)
-        elif self.ramdump.kernel_version >= (4, 19, 0):
+        elif self.ramdump.kernel_version >= (4, 9, 0):
             self.parser = GpuParser_54(self.ramdump)
         else:
             print_out_str(
