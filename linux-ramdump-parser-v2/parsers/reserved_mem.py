@@ -10,13 +10,13 @@
 # MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 # GNU General Public License for more details.
 
-
+import os, re
 from parser_util import register_parser, RamParser
 from print_out import print_out_str
 from mm import get_vmemmap, page_buddy
 from mm import pfn_to_page, page_buddy, page_count, for_each_pfn
 from mm import page_to_pfn, pfn_to_section
-
+from utils.anomalies import Anomaly
 
 def print_reserved_mem(ramdump):
     reserved_mem_addr = ramdump.address_of('reserved_mem')
@@ -68,7 +68,7 @@ def parse_softirq_stat(ramdump):
     no_of_cpus = ramdump.get_num_cpus()
     index = 0
     size_of_irq_stat = ramdump.sizeof('irq_cpustat_t')
-    while index < no_of_cpus:
+    for index in ramdump.iter_cpus():
         if ramdump.kernel_version >= (4, 19):
             irq_stat = irq_stat_addr + ramdump.per_cpu_offset(index)
         else:
@@ -92,8 +92,25 @@ def parse_softirq_stat(ramdump):
         if "TASKLET" in pending:
             print_tasklet_info(ramdump, index, 'tasklet_vec')
             print_tasklet_info(ramdump, index, 'tasklet_hi_vec')
-        index = index + 1
 
+def check_qseecom_invalid_cmds(ramdump):
+    invalid_qsecom_cmds_id = ["3", "5", "7", "9", "14", "15", "16", "17", "19", "23" , "29"]
+    invalid_qsecom_cmds = []
+    return_string = ""
+    if os.path.exists(os.path.join(ramdump.outdir, "qsee_log.txt")):
+        if os.stat(os.path.join(ramdump.outdir, "qsee_log.txt")).st_size:
+            with open(os.path.join(ramdump.outdir, "qsee_log.txt"), "r+") as fd:
+                for line in fd:
+                    if re.search("TZ App cmd handler, cmd_id", line):
+                        cmd_id = line.split()[-1]
+                        if cmd_id in invalid_qsecom_cmds_id:
+                            invalid_qsecom_cmds.append(cmd_id)
+            if len(invalid_qsecom_cmds):
+                return_string += "qsecomm sample app running invalid cmds : "
+                for i in range(len(invalid_qsecom_cmds)):
+                    return_string += invalid_qsecom_cmds[i] + " "
+                return (return_string + "\n")
+    return return_string
 
 def do_parse_qsee_log(ramdump):
     qsee_out = ramdump.open_file('qsee_log.txt')
@@ -531,3 +548,8 @@ class SoftirqStat(RamParser):
 class ParseQseeLog(RamParser):
     def parse(self):
         do_parse_qsee_log(self.ramdump)
+        anomaly = Anomaly()
+        anomaly.setOutputDir(self.ramdump.outdir)
+        return_string = check_qseecom_invalid_cmds(self.ramdump)
+        if len(return_string):
+            anomaly.addWarning("HLOS", "qsee_log.txt", "{0}".format(return_string))
