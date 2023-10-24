@@ -1,5 +1,5 @@
 # Copyright (c) 2012-2021, The Linux Foundation. All rights reserved.
-# Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
+# Copyright (c) 2022-2023, Qualcomm Innovation Center, Inc. All rights reserved.
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License version 2 and
@@ -86,7 +86,7 @@ class SymbolNotFound(Exception):
 
 def is_ramdump_file(val, minidump):
     if not minidump:
-        ddr = re.compile(r'(DDR|EBI)[0-9_CS]+[.]BIN', re.IGNORECASE)
+        ddr = re.compile(r'(DDR|EBI|VMDDR)[0-9_CS]+[.]BIN', re.IGNORECASE)
         imem = re.compile(r'.*IMEM.BIN', re.IGNORECASE)
         if ddr.match(val) or imem.match(val) and not ("md_" in val):
             return True
@@ -171,22 +171,27 @@ class AutoDumpInfoDumpInfoTXT(AutoDumpInfo):
             return
 
         with open(os.path.join(self.autodumpdir, filename)) as f:
-            for line in f.readlines():
-                words = line.split()
-                if not words or not is_ramdump_file(words[-1], self.minidump):
-                    continue
-                fname = words[-1]
-                start = int(words[1], 16)
-                size = int(words[2])
-                filesize = os.path.getsize(
-                    os.path.join(self.autodumpdir, fname))
-                if size != filesize:
-                    print_out_str(
-                        ("!!! Size of %s on disk (%d) doesn't match size " +
-                         "from dump_info.txt (%d). Skipping...")
-                        % (fname, filesize, size))
-                    continue
-                yield fname, start
+            try:
+                for line in f.readlines():
+                    words = line.split()
+                    if not words or not is_ramdump_file(words[-1],
+                                                        self.minidump):
+                        continue
+                    fname = words[-1]
+                    start = int(words[1], 16)
+                    size = int(words[2])
+                    filesize = os.path.getsize(
+                        os.path.join(self.autodumpdir, fname))
+                    if size != filesize:
+                        print_out_str(
+                            ("!!! Size of %s on disk (%d) doesn't match size " +
+                             "from dump_info.txt (%d). Skipping...")
+                            % (fname, filesize, size))
+                        continue
+                    yield fname, start
+            except:
+                print_out_str('!!! Cannot parse dump_info.txt due to improper format!')
+                return
 
 class AutoDumpInfoReducedDump(AutoDumpInfo):
     # Parses binoffsets.txt, dump_info.txt
@@ -244,13 +249,13 @@ class AutoDumpInfodram_cs(AutoDumpInfo):
             return
 
         filename_lst = os.listdir(self.autodumpdir)
-        regex = re.compile(r'^dram_cs|ocimem\S*(0x[A-Fa-f0-9]+)\S+(0x[A-Fa-f0-9]+)')
+        regex = re.compile(r'^(dram_cs|ocimem)\S*(0x[A-Fa-f0-9]+)\S+(0x[A-Fa-f0-9]+)')
 
         for filename in filename_lst:
             m = re.search(regex, filename)
             if m:
-                start = int(m.group(1), 16)
-                end = int(m.group(2), 16)
+                start = int(m.group(2), 16)
+                end = int(m.group(3), 16)
 
                 filesize = os.path.getsize(
                     os.path.join(self.autodumpdir, filename))
@@ -743,7 +748,7 @@ class RamDump():
                 else:
                     self.kasan_shadow_size = 1 << (self.va_bits - 3)
             kimage_vaddr = self.page_end + modules_vsize
-            if self.get_kernel_version() < (5, 15, 0):
+            if self.get_kernel_version() < (5, 10, 0):
                 kimage_vaddr += bpf_jit_vsize
 
             # new since v5.11: https://lore.kernel.org/all/20201008153602.9467-3-ardb@kernel.org/
@@ -790,10 +795,12 @@ class RamDump():
         self.objdump_path = objdump_path
         self.outdir = options.outdir
         self.ftrace_args = options.ftrace_args
+        self.ftrace_max_size = options.ftrace_max_size
         self.imem_fname = None
         self.gdbmi = None
         self.gdbmi_hyp = None
         self.arm64 = options.arm64
+        self.logcat_limit_time = options.logcat_limit_time
         self.ndk_compatible = False
         self.lookup_table = []
         self.ko_file_names = []
@@ -801,6 +808,7 @@ class RamDump():
         self.datatype_dict = {}
         self.enum_data = {}
         self.available_cores = []
+        self.skip_TLB_Cache_parse = options.skip_TLB_Cache_parse
 
         if gdb_ndk_path:
             self.gdbmi = gdbmi.GdbMI(self.gdb_ndk_path, self.vmlinux,
@@ -833,10 +841,6 @@ class RamDump():
         self.dcc = False
         self.sysreg = False
         self.t32_host_system = options.t32_host_system or None
-        self.ipc_log_test = options.ipc_test
-        self.ipc_log_skip = options.ipc_skip
-        self.ipc_log_debug = options.ipc_debug
-        self.ipc_log_help = options.ipc_help
         self.use_stdout = options.stdout
         self.kernel_version = (0, 0, 0)
         self.linux_banner = None
@@ -911,11 +915,11 @@ class RamDump():
             if not options.autodump:
                 file_path = options.ram_elf_addr
             else:
-                file_path = os.path.join(options.autodump, 'ap_minidump.elf')
+                file_path = os.path.join(options.outdir, 'ap_minidump.elf')
             self.ram_elf_file = file_path
             if not os.path.exists(file_path):
                 print_out_str("ELF file not exists, try to generate")
-                if minidump_util.generate_elf(options.autodump):
+                if minidump_util.generate_elf(options.autodump, options.outdir, self.svm):
                     print_out_str("!!! ELF file generate failed")
                     sys.exit(1)
             fd = open(file_path, 'rb')
@@ -933,7 +937,7 @@ class RamDump():
                             kva_dump_addr = pa
                 self.ebi_files_minidump.append((idx, pa, end_addr, va,size))
 
-            if os.path.exists(os.path.join(options.autodump, "md_KVA_DUMP.BIN")):
+            if options.autodump and os.path.exists(os.path.join(options.autodump, "md_KVA_DUMP.BIN")):
                 file_path = os.path.join(options.autodump, "md_KVA_DUMP.BIN")
                 fd = open(file_path, 'rb')
                 kva_elf = ELFFile(fd)
@@ -970,7 +974,7 @@ class RamDump():
                     options.phys_offset))
             self.phys_offset = options.phys_offset
         self.s2_walk = False
-        if self.svm:
+        if self.svm and not self.minidump:
             from extensions.hyp_trace import HypDump
             hyp_dump = HypDump(self)
             hyp_dump.vmtype = self.svm
@@ -1071,7 +1075,7 @@ class RamDump():
 
                 print_out_str('!!! Exiting now')
                 sys.exit(1)
-        if self.get_kernel_version() > (5, 7, 0):
+        if self.get_kernel_version() > (5, 7, 0) and self.arm64:
             stext = self.address_of('primary_entry')
         else:
             stext = self.address_of('stext')
@@ -1466,10 +1470,7 @@ class RamDump():
         launch_config.write('PBI=SIM\n')
         launch_config.write('\n')
         launch_config.write('SCREEN=\n')
-        if t32_host_system != 'Linux':
-            launch_config.write('FONT=SMALL\n')
-        else:
-            launch_config.write('FONT=LARGE\n')
+        launch_config.write('FONT=LARGE\n')
         launch_config.write('HEADER=Trace32-ScorpionSimulator\n')
         launch_config.write('\n')
         if t32_host_system != 'Linux':
@@ -1601,10 +1602,20 @@ class RamDump():
 
         if t32_host_system != 'Linux':
             if self.arm64:
+                startup_script.write('IF OS.DIR("C:\\T32\\demo\\arm64")\n')
+                startup_script.write('(\n')
                 startup_script.write(
                      'task.config C:\\T32\\demo\\arm64\\kernel\\linux\\awareness\\linux.t32 /ACCESS NS:\n')
                 startup_script.write(
                      'menu.reprogram C:\\T32\\demo\\arm64\\kernel\\linux\\awareness\\linux.men\n')
+                startup_script.write(')\n')
+                startup_script.write('ELSE\n')
+                startup_script.write('(\n')
+                startup_script.write(
+                    'task.config C:\\T32\\demo\\arm\\kernel\\linux\\awareness\\linux.t32 /ACCESS NS:\n')
+                startup_script.write(
+                    'menu.reprogram C:\\T32\\demo\\arm\\kernel\\linux\\awareness\\linux.men\n')
+                startup_script.write(')\n')
             else:
                 if self.kernel_version > (3, 0, 0):
                     startup_script.write(
@@ -1618,10 +1629,20 @@ class RamDump():
                         'menu.reprogram c:\\t32\\demo\\arm\\kernel\\linux\\linux.men\n')
         else:
             if self.arm64:
+                startup_script.write('IF OS.DIR("/opt/t32/demo/arm64")\n')
+                startup_script.write('(\n')
                 startup_script.write(
                     'task.config /opt/t32/demo/arm64/kernel/linux/linux-3.x/linux3.t32\n')
                 startup_script.write(
                     'menu.reprogram /opt/t32/demo/arm64/kernel/linux/linux-3.x/linux.men\n')
+                startup_script.write(')\n')
+                startup_script.write('ELSE\n')
+                startup_script.write('(\n')
+                startup_script.write(
+                    'task.config /opt/t32/demo/arm/kernel/linux/linux-3.x/linux3.t32\n')
+                startup_script.write(
+                    'menu.reprogram /opt/t32/demo/arm/kernel/linux/linux-3.x/linux.men\n')
+                startup_script.write(')\n')
             else:
                 if self.kernel_version > (3, 0, 0):
                     startup_script.write(
@@ -1637,7 +1658,24 @@ class RamDump():
         if self.get_kernel_version() >= (5, 10) and not self.minidump:
             mod_dir = os.path.dirname(self.vmlinux)
             mod_dir = os.path.abspath(mod_dir)
-            startup_script.write('sYmbol.AUTOLOAD.CHECKCOMMAND  ' + '"do C:\\T32\\demo\\arm64\\kernel\\linux\\awareness\\autoload.cmm"' + '\n')
+            if t32_host_system != 'Linux':
+                startup_script.write('IF OS.DIR("C:\\T32\\demo\\arm64")\n')
+                startup_script.write('(\n')
+                startup_script.write('sYmbol.AUTOLOAD.CHECKCOMMAND  ' + '"do C:\\T32\\demo\\arm64\\kernel\\linux\\awareness\\autoload.cmm"' + '\n')
+                startup_script.write(')\n')
+                startup_script.write('ELSE\n')
+                startup_script.write('(\n')
+                startup_script.write('sYmbol.AUTOLOAD.CHECKCOMMAND  ' + '"do C:\\T32\\demo\\arm\\kernel\\linux\\etc\\gdb\\gdb_autoload.cmm"' + '\n')
+                startup_script.write(')\n')
+            else:
+                startup_script.write('IF OS.DIR("/opt/t32/demo/arm64")\n')
+                startup_script.write('(\n')
+                startup_script.write('sYmbol.AUTOLOAD.CHECKCOMMAND  ' + '"do /opt/t32/demo/arm64/kernel/linux/awareness/autoload.cmm"' + '\n')
+                startup_script.write(')\n')
+                startup_script.write('ELSE\n')
+                startup_script.write('(\n')
+                startup_script.write('sYmbol.AUTOLOAD.CHECKCOMMAND  ' + '"do /opt/t32/demo/arm/kernel/linux/etc/gdb/gdb_autoload.cmm"' + '\n')
+                startup_script.write(')\n')
             if self.module_table.sym_path_list:
                 startup_script.write("y.spath =  " +'"{0}"'.format(self.module_table.sym_path_list[0])+ '\n')
                 if len(self.module_table.sym_path_list) > 1 :
@@ -1738,7 +1776,7 @@ class RamDump():
             else:
                 if self.minidump:
                     for a in self.ebi_files:
-                        if "md_SHRDIMEM" in a[3]:
+                        if "md_SHRDIMEM".lower() in a[3].lower():
                             self.kaslr_addr = a[1] + 0x6d0
                             break
                 kaslr_magic = self.read_u32(self.kaslr_addr, False)
@@ -1977,6 +2015,9 @@ class RamDump():
         next_offset = self.field_offset('struct list_head', 'next')
         list_offset = self.field_offset('struct module', 'list')
         name_offset = self.field_offset('struct module', 'name')
+        if self.is_config_defined('CONFIG_SMP'):
+            percpu_offset = self.field_offset('struct module', 'percpu')
+            percpu_size_offset = self.field_offset('struct module', 'percpu_size')
 
         if self.kernel_version > (4, 9, 0):
             module_core_offset = self.field_offset('struct module', 'core_layout.base')
@@ -2040,6 +2081,11 @@ class RamDump():
                                      '.text', '.text.bss', '.text.hot', '.text.unlikely']:
                     continue
                 mod_tbl_ent.section_offsets[sect_name] = sect_addr
+            if self.is_config_defined('CONFIG_SMP'):
+                percpu_size = self.read_u32(module + percpu_size_offset)
+                if percpu_size is not 0:
+                    percpu_pointer = self.read_pointer(module + percpu_offset)
+                    mod_tbl_ent.section_offsets['.data..percpu'] = percpu_pointer
             self.module_table.add_entry(mod_tbl_ent)
 
             next_list_ent = self.read_pointer(next_list_ent + next_offset)
@@ -2077,7 +2123,7 @@ class RamDump():
         if not mod_tbl_ent.set_sym_path(ko_file_list[mod_tbl_ent.name]):
             return
 
-        if self.is_config_defined("CONFIG_KALLSYMS"):
+        if self.is_config_defined("CONFIG_KALLSYMS") and not self.minidump:
             symtab_offset = self.field_offset('struct mod_kallsyms', 'symtab')
             num_symtab_offset = self.field_offset('struct mod_kallsyms', 'num_symtab')
             strtab_offset = self.field_offset('struct mod_kallsyms', 'strtab')
@@ -2176,7 +2222,7 @@ class RamDump():
             self.parse_symbols_of_one_module(mod_tbl_ent, ko_file_list)
 
     def add_symbols_to_global_lookup_table(self):
-        if self.is_config_defined("CONFIG_KALLSYMS"):
+        if self.is_config_defined("CONFIG_KALLSYMS") and not self.minidump:
             for mod_tbl_ent in self.module_table.module_table:
                 for sym in mod_tbl_ent.kallsyms_table:
                     if sym[1].startswith('$x') or sym[1].startswith('$d'):
@@ -2310,6 +2356,12 @@ class RamDump():
         #print "hex of address in get_symbol_info1 {0}".format(hex(addr1))
         addr1, desc = self.step_through_jump_table(addr1)
         symbol_obj =  self.gdbmi.get_symbol_info(addr1)
+        module = symbol_obj.section.split('\\\\')[-1]
+        if self.minidump:
+            if module == 'vmlinux':
+                return symbol_obj.symbol + desc + " " + str(symbol_obj.offset)
+            else:
+                return symbol_obj.symbol + desc + " " + str(symbol_obj.offset) + " [" + module + "]"
         return symbol_obj.symbol + desc
 
     def type_of(self, symbol):
@@ -2411,6 +2463,16 @@ class RamDump():
         high = len(self.lookup_table) - 1
 
         addr, desc = self.step_through_jump_table(addr)
+
+        if self.minidump:
+            symbol_str = self.get_symbol_info1(addr)
+            words = symbol_str.split(" ")
+            symbol = words[0]
+            offset = words[1]
+            if len(words) == 3:
+                module = words[2]
+                return (symbol + ' ' + module, int(offset))
+            return (symbol, int(offset))
 
         if addr is None or addr < table[low][0] or addr > table[high][0]:
             return None
@@ -2686,7 +2748,7 @@ class RamDump():
             return None
         return struct.unpack(format_string, s)
 
-    def hexdump(self, addr_or_name, length, virtual=True, file_object=None):
+    def hexdump(self, addr_or_name, length, virtual=True, file_object=None, little_endian=True):
         """Returns a string with a hexdump (in the format of ``xxd``).
 
         ``length`` is in bytes.
@@ -2703,15 +2765,42 @@ class RamDump():
         ffffffc000c610f8: 7273 696f 6e20 342e 392e 782d 676f 6f67  rsion 4.9.x-goog
         ffffffc000c61108: 6c65 2032 3031 3430 3832 3720 2870 7265  le 20140827 (pre
         ffffffc000c61118: 7265 6c65 6173 6529 2028 4743 4329 2029  release) (GCC) )
+
+        If little_endian = False, each 4 byte chunk will be printed in big endian form, like how
+        Trace32 displays memory. The string below looks jumbled but this format is useful when
+        decoding USB TRB rings, for instance.
+        Ex:
+
+        >>> print(dump.hexdump('linux_banner', 0x80, little_endian=False))
+        ffffffe03b562920: 756e 694c 6576 2078 6f69 7372 2e35 206e  uniLev xoisr.5 n
+        ffffffe03b562930: 372e 3531 6b71 2d38 6f63 2d69 6c6f 736e  7.51kq-8oc-ilosn
+        ffffffe03b562940: 7461 6469 6e61 2d65 696f 7264 2d33 3164  tadina-eiord-31d
+        ffffffe03b562950: 6667 2d38 3934 3035 6632 3139 2034 3731  fg-89405f219 471
+        ffffffe03b562960: 6975 6228 752d 646c 4072 6573 6c69 7562  iub(u-dl@resliub
+        ffffffe03b562970: 6f68 2d64 2029 7473 646e 4128 6469 6f72  oh-d )tsdnA(dior
+        ffffffe03b562980: 3538 2820 3036 3830 6220 2c38 6465 7361  58( 0680b ,8desa
+        ffffffe03b562990: 206e 6f20 3035 3472 6534 3837 6c63 2029   no 054re487lc )
         """
         from io import StringIO
         sio = StringIO()
         address = self.resolve_virt(addr_or_name)
-        parser_util.xxd(
-            address,
-            [self.read_byte(address + i, virtual=virtual) or 0
-             for i in range(length)],
-            file_object=sio)
+
+        if little_endian:
+            parser_util.xxd(
+                address,
+                [self.read_byte(address + i, virtual=virtual) or 0
+                 for i in range(length)],
+                file_object=sio)
+        else:
+            places = []
+            for i in range(int(length / 4)):
+                places.extend([(i + 1) * 4 - 1, (i + 1) * 4 - 2, (i + 1) * 4 - 3, i * 4])
+            parser_util.xxd(
+                address,
+                [self.read_byte(address + i, virtual=virtual) or 0
+                 for i in places],
+                file_object=sio)
+
         ret = sio.getvalue()
         sio.close()
         return ret
